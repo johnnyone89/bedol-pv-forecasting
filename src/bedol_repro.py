@@ -5,7 +5,7 @@ experiments from the public CSV files. It does not contain cached paper outputs.
 """
 
 from pathlib import Path
-import math
+from bedol_models import BEDOLFamily, cosine_tf
 import random
 import numpy as np
 import pandas as pd
@@ -55,6 +55,8 @@ def seed_everything(seed: int) -> None:
 
 def load_public_data(data_dir, manifest_path):
     manifest = pd.read_csv(manifest_path)
+    if manifest.site_id.duplicated().any():
+        raise ValueError("Duplicate site in the manifest")
     frames = {}
     for _, row in manifest.iterrows():
         path = Path(data_dir) / row["filename"]
@@ -65,7 +67,11 @@ def load_public_data(data_dir, manifest_path):
             )
         df = pd.read_csv(path)
         df["ds"] = pd.to_datetime(df["interval_start_kst"])
-        df = df.sort_values("ds").drop_duplicates("ds").reset_index(drop=True)
+        df = df.sort_values("ds").reset_index(drop=True)
+        if len(df) != int(row["rows"]) or not df.site_id.eq(row["site_id"]).all():
+            raise ValueError(f"Unexpected site or row count in {path.name}")
+        if df.ds.isna().any() or not df.ds.diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
+            raise ValueError(f"Duplicate or missing timestamp in {path.name}")
         if df[TARGET].isna().any():
             raise ValueError(f"{row['site_id']}: {TARGET} contains missing values.")
         frames[row["site_id"]] = df
@@ -92,231 +98,124 @@ def audit_public_data(frames, manifest):
 
 
 def prepare_frames(frames, splits):
-    site_to_idx = {s: i for i, s in enumerate(frames)}
-    proc, meta = {}, {}
-
+    """Fit robust weather statistics and plant scales on the training periods alone."""
+    if set(frames) != set(splits.site_id) or splits.site_id.duplicated().any():
+        raise ValueError("Supply one split per source site")
+    boundaries = splits.set_index("site_id")
+    train = {}
     for site, df in frames.items():
-        sp = splits.loc[splits.site_id.eq(site)].iloc[0]
-        train_end = pd.Timestamp(sp.train_end)
-        tr = df[df.ds <= train_end].copy()
+        sp = boundaries.loc[site]
+        i, j = int(sp.train_hours), int(sp.train_hours + sp.val_hours)
+        expected = pd.to_datetime([sp.train_end, sp.val_start, sp.val_end, sp.test_start, sp.test_end], format="mixed")
+        if len(df) != j + int(sp.test_hours) or not (df.ds.iloc[[i-1, i, j-1, j, -1]].values == expected.values).all():
+            raise ValueError(f"Split boundaries disagree with the hourly data for {site}")
+        train[site] = df.iloc[:i]
 
-        # Training-only scale and weather statistics.
-        capacity = float(max(tr[TARGET].max(), 1e-6))
-        xcols = [c for c in WEATHER if c in df.columns]
-        med = tr[xcols].median()
-        sd = tr[xcols].std().replace(0, 1).fillna(1)
-
+    w = np.concatenate([d[WEATHER].to_numpy(float) for d in train.values()])
+    lo, median, hi = np.percentile(w, [10, 50, 90], axis=0)
+    spread = np.where(hi-lo < 10*np.finfo(float).eps, 1, hi-lo)
+    proc, meta = {}, {}
+    future = ["hour_sin", "hour_cos", "dow_sin", "dow_cos", "doy_sin", "doy_cos"]
+    history = ["y_norm", *WEATHER, *future, "quality_ok"]
+    for site, df in frames.items():
+        # The column called capacity is a normalization scale, not rated capacity.
+        scale = float(train[site][TARGET].quantile(.995))
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError(f"Invalid training scale for {site}")
         z = df.copy()
-        for c in xcols:
-            z[c] = z[c].ffill().fillna(med[c])
-            z[c] = (z[c] - med[c]) / sd[c]
-
-        z["y_norm"] = z[TARGET].clip(lower=0) / capacity
-        hr = z.ds.dt.hour.to_numpy()
-        doy = z.ds.dt.dayofyear.to_numpy()
-        dow = z.ds.dt.dayofweek.to_numpy()
-        z["hour_sin"] = np.sin(2 * np.pi * hr / 24)
-        z["hour_cos"] = np.cos(2 * np.pi * hr / 24)
-        z["doy_sin"] = np.sin(2 * np.pi * (doy - 1) / 365.25)
-        z["doy_cos"] = np.cos(2 * np.pi * (doy - 1) / 365.25)
-        z["dow_sin"] = np.sin(2 * np.pi * dow / 7)
-        z["dow_cos"] = np.cos(2 * np.pi * dow / 7)
-        z["weekend"] = (dow >= 5).astype(float)
-
+        z[WEATHER] = (z[WEATHER].to_numpy(float) - median) / spread
+        z["y_norm"] = z[TARGET].to_numpy(np.float32) / scale
+        z["quality_ok"] = z.quality_flag.eq("ok").astype(float)
+        t = z.ds.dt
+        for name, value, period in [("hour", t.hour, 24), ("dow", t.dayofweek, 7), ("doy", t.dayofyear, 365.25)]:
+            z[name+"_sin"] = np.sin(2*np.pi*value/period)
+            z[name+"_cos"] = np.cos(2*np.pi*value/period)
+        if not np.isfinite(z[history].to_numpy(float)).all():
+            raise ValueError(f"Nonfinite inputs for {site}")
         proc[site] = z
-        meta[site] = {"capacity": capacity}
-
-    common_weather = [
-        c for c in WEATHER if all(c in proc[s].columns for s in proc)
-    ]
-    hist_features = ["y_norm"] + common_weather + [
-        "hour_sin", "hour_cos", "doy_sin", "doy_cos",
-        "dow_sin", "dow_cos", "weekend",
-    ]
-    future_features = [
-        "hour_sin", "hour_cos", "doy_sin", "doy_cos",
-        "dow_sin", "dow_cos", "weekend",
-    ]
-    return proc, meta, site_to_idx, hist_features, future_features
+        meta[site] = {"capacity": scale}
+    return proc, meta, {s: i for i, s in enumerate(frames)}, history, future
 
 
 def build_origins(proc, splits, site, split_name, stride):
-    df = proc[site]
+    """Return first-target indices. Apply the stride before masking a full path."""
     sp = splits.loc[splits.site_id.eq(site)].iloc[0]
-    if split_name == "train":
-        start, end = df.ds.iloc[LOOKBACK - 1], pd.Timestamp(sp.train_end)
-    elif split_name == "val":
-        start, end = pd.Timestamp(sp.val_start), pd.Timestamp(sp.val_end)
-    else:
-        start, end = pd.Timestamp(sp.test_start), pd.Timestamp(sp.test_end)
-
-    valid = np.where(
-        (df.ds.values >= np.datetime64(start))
-        & (df.ds.values <= np.datetime64(end))
-    )[0]
-    valid = valid[(valid >= LOOKBACK - 1) & (valid + HORIZON < len(df))]
-    return valid[::stride]
+    tr, val = int(sp.train_hours), int(sp.val_hours)
+    start, stop = {"train": (LOOKBACK, tr), "val": (tr, tr+val),
+                   "test": (tr+val, len(proc[site]))}[split_name]
+    flag = "recommended_for_training_filled" if split_name == "train" else "recommended_for_evaluation"
+    ids = np.arange(start, stop-HORIZON+1, stride)
+    ok = proc[site][flag].eq(1).to_numpy()
+    return ids[ok[ids[:, None] + np.arange(HORIZON)].all(axis=1)]
 
 
 class SolarWindows(Dataset):
     def __init__(
-        self, proc, splits, site_to_idx, hist_features, future_features, split_name
+        self, proc, splits, site_to_idx, hist_features, future_features, split_name, stride=None
     ):
         self.proc = proc
         self.site_to_idx = site_to_idx
         self.hist_features = hist_features
         self.future_features = future_features
-        stride = {
+        stride = stride or {
             "train": TRAIN_STRIDE,
             "val": VAL_STRIDE,
             "test": TEST_STRIDE,
         }[split_name]
         self.items = [
-            (site, int(i))
-            for site in proc
+            (site, int(i)) for site in proc
             for i in build_origins(proc, splits, site, split_name, stride)
         ]
+        self.data = {
+            s: (torch.from_numpy(d[hist_features].to_numpy(np.float32)),
+                torch.from_numpy(d[future_features].to_numpy(np.float32)), d.ds.astype(str).tolist())
+            for s, d in proc.items()
+        }
 
     def __len__(self):
         return len(self.items)
 
     def __getitem__(self, k):
         site, i = self.items[k]
-        d = self.proc[site]
-        hist = d.iloc[i - LOOKBACK + 1 : i + 1][self.hist_features].to_numpy(np.float32)
-        fut = d.iloc[i + 1 : i + HORIZON + 1][self.future_features].to_numpy(np.float32)
-        y = d.iloc[i + 1 : i + HORIZON + 1]["y_norm"].to_numpy(np.float32)
-        target_times = d.iloc[i + 1 : i + HORIZON + 1]["ds"].astype(str).tolist()
-        return (
-            torch.from_numpy(hist),
-            torch.from_numpy(fut),
-            torch.tensor(self.site_to_idx[site]),
-            torch.from_numpy(y),
-            site,
-            str(d.iloc[i + 1].ds),
-            target_times,
-        )
+        hist, fut, times = self.data[site]
+        return (hist[i-LOOKBACK:i], fut[i:i+HORIZON], torch.tensor(self.site_to_idx[site]),
+                hist[i:i+HORIZON, 0], site, times[i], times[i:i+HORIZON])
 
 
-class SelectiveStateEncoder(nn.Module):
-    def __init__(self, in_dim, hidden, dropout, fixed_transition=False):
-        super().__init__()
-        self.in_proj = nn.Sequential(
-            nn.Linear(in_dim, hidden), nn.GELU(), nn.Dropout(dropout)
-        )
-        self.proposal = nn.Linear(hidden * 2, hidden)
-        self.gate = nn.Linear(hidden * 2, hidden)
-        self.fixed_transition = fixed_transition
-        self.fixed_alpha = (
-            nn.Parameter(torch.zeros(hidden)) if fixed_transition else None
-        )
-
-    def forward(self, x):
-        h = torch.zeros(x.size(0), self.proposal.out_features, device=x.device)
-        alphas = []
-        for t in range(x.size(1)):
-            r = self.in_proj(x[:, t])
-            q = torch.cat([r, h], -1)
-            u = torch.tanh(self.proposal(q))
-            if self.fixed_transition:
-                a = torch.sigmoid(self.fixed_alpha).expand_as(h)
-            else:
-                a = torch.sigmoid(self.gate(q))
-            h = a * h + (1 - a) * u
-            alphas.append(a)
-        return h, torch.stack(alphas, 1)
-
-
-class BEDOL(nn.Module):
+class BEDOL(BEDOLFamily):
+    """Shared, input-only state transition and post-encoder site embedding."""
     def __init__(self, n_hist, n_fut, n_sites, variant="full"):
-        super().__init__()
-        self.variant = variant
-        h, z, se = HP["hidden_dim"], HP["latent_dim"], HP["site_emb_dim"]
-        self.encoder = SelectiveStateEncoder(
-            n_hist, h, HP["dropout"], fixed_transition=(variant == "fixed_transition")
+        if (n_hist, n_fut) != (22, 6):
+            raise ValueError("Use the released history and calendar feature order.")
+        if variant not in {"full", "no_bayesian_latent", "no_site_embedding",
+                           "no_nlinear_anchor", "fixed_transition", "no_teacher_forcing"}:
+            raise ValueError(variant)
+        super().__init__(
+            "SelectiveSSM", n_hist, n_sites, hidden_dim=HP["hidden_dim"],
+            latent_dim=HP["latent_dim"], site_emb_dim=HP["site_emb_dim"],
+            dropout=HP["dropout"], prior_sigma=HP["prior_sigma"],
+            use_bayes=variant != "no_bayesian_latent", use_nlinear=variant != "no_nlinear_anchor",
+            use_site_embedding=variant != "no_site_embedding",
+            encoder_params={"fixed_transition": variant == "fixed_transition"},
         )
-        self.site_emb = nn.Embedding(n_sites, se)
-        cond_dim = h if variant == "no_site_embedding" else h + se
-        self.mu = nn.Linear(cond_dim, z)
-        self.logvar = nn.Linear(cond_dim, z)
-        self.anchor = nn.Linear(LOOKBACK, HORIZON)
-        dec_in = z + (0 if variant == "no_site_embedding" else se) + n_fut + 2
-        self.decoder = nn.GRUCell(dec_in, h)
-        self.out = nn.Linear(h, 1)
-        self.log_sigma = nn.Linear(h, 1)
-        self.res_gate = nn.Linear(h, 1)
+        self.variant = variant
 
-    def forward(self, hist, fut, site, y_true=None, tf_ratio=0.0, sample=True):
-        state, alpha = self.encoder(hist)
-        emb = self.site_emb(site)
-        cond = state if self.variant == "no_site_embedding" else torch.cat([state, emb], -1)
-        mu = self.mu(cond)
-        lv = self.logvar(cond).clamp(-10, 6)
-
-        if self.variant == "no_bayesian_latent":
-            z = mu
-        else:
-            eps = (
-                torch.randn_like(mu)
-                if sample
-                else torch.zeros_like(mu)
-            )
-            z = mu + torch.exp(0.5 * lv) * eps
-
-        past_y = hist[:, :, 0]
-        last = past_y[:, -1:]
-        anchor = self.anchor(past_y - last) + last
-        if self.variant == "no_nlinear_anchor":
-            anchor = torch.zeros_like(anchor)
-
-        q, prev, preds, logs = state, last, [], []
-        for k in range(HORIZON):
-            prev_in = prev
-            if (
-                self.training
-                and y_true is not None
-                and self.variant != "no_teacher_forcing"
-                and random.random() < tf_ratio
-            ):
-                prev_in = y_true[:, k : k + 1]
-
-            pieces = [z]
-            if self.variant != "no_site_embedding":
-                pieces.append(emb)
-            pieces += [fut[:, k], anchor[:, k : k + 1], prev_in]
-            q = self.decoder(torch.cat(pieces, -1), q)
-            delta = self.out(q)
-            gate = torch.sigmoid(self.res_gate(q))
-            pred = (anchor[:, k : k + 1] + gate * delta).clamp(min=0)
-            preds.append(pred)
-            logs.append(self.log_sigma(q).clamp(-5, 3))
-            prev = pred
-
-        return torch.cat(preds, 1), torch.cat(logs, 1), mu, lv, alpha
+    def forward(self, hist, fut, site, y_true=None, tf_ratio=0., sample=True):
+        # BEDOLFamily consumes y[j] only after producing the prediction at j.
+        tf_ratio = 0. if self.variant == "no_teacher_forcing" else tf_ratio
+        return super().forward(hist, fut, site, y_true, tf_ratio, sample)
 
 
-def bedol_loss(pred, logs, mu, lv, y):
+def bedol_loss(model, pred, logs, y, n_train):
     err = pred - y
-    mse = (err ** 2).mean()
-    huber = torch.nn.functional.huber_loss(pred, y, delta=0.1)
-    ramp = ((pred[:, 1:] - pred[:, :-1] - (y[:, 1:] - y[:, :-1])) ** 2).mean()
-    energy = ((pred.sum(1) - y.sum(1)) ** 2).mean() / HORIZON
-    nll = (0.5 * torch.exp(-2 * logs) * err ** 2 + logs).mean()
-    prior_var = HP["prior_sigma"] ** 2
-    kl = 0.5 * (
-        (torch.exp(lv) + mu ** 2) / prior_var
-        - 1
-        - lv
-        + math.log(prior_var)
-    ).mean()
-    return (
-        mse
-        + LOSS_W["huber"] * huber
-        + LOSS_W["ramp"] * ramp
-        + LOSS_W["energy"] * energy
-        + LOSS_W["nll"] * nll
-        + HP["kl_weight"] * kl
-    )
+    mse = err.square().mean()
+    huber = nn.functional.huber_loss(pred, y, delta=.1)
+    ramp = err.diff(dim=1).square().mean()
+    energy = err.sum(1).square().mean() / HORIZON
+    nll = (.5*torch.exp(-2*logs)*err.square() + logs).mean()
+    return (mse + LOSS_W["huber"]*huber + LOSS_W["ramp"]*ramp +
+            LOSS_W["energy"]*energy + LOSS_W["nll"]*nll +
+            HP["kl_weight"]*model.kl()/n_train)
 
 
 def make_loader(ds, batch_size=128, shuffle=False):
@@ -341,8 +240,8 @@ def validation_mse(model, ds, device, batch_size=128):
             y.to(device),
         )
         pred, *_ = model(hist, fut, site, sample=False)
-        vals.append(float(((pred - y) ** 2).mean().cpu()))
-    return float(np.mean(vals))
+        vals.append(float(((pred - y) ** 2).sum().cpu()))
+    return float(np.sum(vals) / (len(ds)*HORIZON))
 
 
 def train_one(
@@ -369,12 +268,7 @@ def train_one(
 
     for epoch in range(max_epochs):
         model.train()
-        frac = epoch / max(1, max_epochs - 1)
-        tf = (
-            max(0.0, HP["tf_start"] * (1 - frac / HP["tf_zero_fraction"]))
-            if variant != "no_teacher_forcing"
-            else 0.0
-        )
+        tf = cosine_tf(epoch, max_epochs, HP["tf_start"], HP["tf_zero_fraction"])
         for hist, fut, site, y, *_ in make_loader(train_ds, batch_size, True):
             hist, fut, site, y = (
                 hist.to(device),
@@ -383,10 +277,10 @@ def train_one(
                 y.to(device),
             )
             opt.zero_grad(set_to_none=True)
-            pred, logs, mu, lv, _ = model(
+            pred, logs, _ = model(
                 hist, fut, site, y_true=y, tf_ratio=tf, sample=True
             )
-            loss = bedol_loss(pred, logs, mu, lv, y)
+            loss = bedol_loss(model, pred, logs, y, len(train_ds))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -415,69 +309,26 @@ def train_one(
 def predict_ensemble(
     models, ds, proc, meta, device, batch_size=128, mc_samples=0
 ):
+    """Use posterior means for a fast check or average sampled weight draws."""
     rows = []
-    for hist, fut, site, y, site_names, origins, target_times in make_loader(
-        ds, batch_size, False
-    ):
-        hist, fut, site_t = hist.to(device), fut.to(device), site.to(device)
-        point_preds = []
-        mc_preds = []
-
-        for model in models:
-            model.eval()
-            pred, *_ = model(hist, fut, site_t, sample=False)
-            point_preds.append(pred.cpu().numpy())
-            if mc_samples:
-                for _ in range(mc_samples):
-                    draw, *_ = model(hist, fut, site_t, sample=True)
-                    mc_preds.append(draw.cpu().numpy())
-
-        pred = np.mean(point_preds, axis=0)
-        yy = y.numpy()
-
-        for b, site_name in enumerate(site_names):
-            cap = meta[site_name]["capacity"]
-            raw = proc[site_name].set_index("ds")
-            origin = pd.Timestamp(origins[b])
-            for h in range(HORIZON):
-                target_time = origin + pd.Timedelta(hours=h)
-                eval_flag = (
-                    int(raw.loc[target_time, "recommended_for_evaluation"])
-                    if target_time in raw.index
-                    else 0
-                )
-                imputed_flag = (
-                    int(raw.loc[target_time, "target_imputed"])
-                    if target_time in raw.index
-                    else 0
-                )
-                rows.append(
-                    (
-                        site_name,
-                        origin,
-                        h + 1,
-                        target_time,
-                        yy[b, h] * cap,
-                        pred[b, h] * cap,
-                        cap,
-                        eval_flag,
-                        imputed_flag,
-                    )
-                )
-    return pd.DataFrame(
-        rows,
-        columns=[
-            "site_id",
-            "origin",
-            "horizon",
-            "target_time",
-            "y_true",
-            "pred",
-            "capacity",
-            "eval_flag",
-            "target_imputed",
-        ],
-    )
+    for hist, fut, site, y, names, origins, _ in make_loader(ds, batch_size, False):
+        x, f, sid = hist.to(device), fut.to(device), site.to(device)
+        draws = [
+            m.eval()(x, f, sid, sample=mc_samples > 0)[0]
+            for m in models for _ in range(max(1, mc_samples))
+        ]
+        pred = torch.stack(draws).mean(0).cpu().numpy()
+        cap = np.array([meta[s]["capacity"] for s in names])
+        t = pd.to_datetime(list(origins)).repeat(HORIZON)
+        h = np.tile(np.arange(1, HORIZON+1), len(origins))
+        rows.append(pd.DataFrame(dict(site_id=np.repeat(names, HORIZON), origin=t, horizon=h,
+            target_time=t+pd.to_timedelta(h-1, unit="h"), y_true=(y.numpy()*cap[:,None]).ravel(),
+            pred=(pred*cap[:,None]).ravel(), capacity=np.repeat(cap, HORIZON))))
+    result = pd.concat(rows, ignore_index=True)
+    for site, g in result.groupby("site_id"):
+        flags = proc[site].set_index("ds").loc[g.target_time, ["recommended_for_evaluation", "target_imputed"]]
+        result.loc[g.index, ["eval_flag", "target_imputed"]] = flags.to_numpy()
+    return result.astype({"eval_flag":int, "target_imputed":int})
 
 
 def summarize_predictions(df, primary_only=True):
@@ -523,24 +374,26 @@ def origin_loss(df):
 
 
 def moving_block_bootstrap(a, b, block=28, reps=1000, seed=2026):
-    d = a.merge(b, on=["site_id", "origin"], suffixes=("_a", "_b"))
-    d["diff"] = d.loss_a - d.loss_b
+    """Site-stratified, noncircular blocks of paired origin losses."""
+    d = a.merge(b, on=["site_id","origin"], suffixes=("_a","_b"), validate="one_to_one")
+    if len(d) != len(a) or len(d) != len(b) or d.empty:
+        raise ValueError("Both models must have exactly the same origins.")
+    d["delta"] = d.loss_a - d.loss_b
     rng = np.random.default_rng(seed)
-    sites = {
-        s: g.sort_values("origin").diff.to_numpy()
-        for s, g in d.groupby("site_id")
-    }
-    observed = float(np.mean([v.mean() for v in sites.values()]))
-    boots = []
-    for _ in range(reps):
-        site_means = []
-        for v in sites.values():
-            n = len(v)
-            sample = []
-            while len(sample) < n:
-                start = int(rng.integers(0, n))
-                sample.extend(v[(np.arange(start, start + block) % n)].tolist())
-            site_means.append(np.mean(sample[:n]))
-        boots.append(np.mean(site_means))
-    lo, hi = np.quantile(boots, [0.025, 0.975])
-    return observed, float(lo), float(hi)
+    observed, draws = [], []
+    for _, g in d.groupby("site_id"):
+        v = g.sort_values("origin")["delta"].to_numpy()
+        n = len(v)
+        if not 1 <= block <= n:
+            raise ValueError("Block length must fit within each site.")
+        k, rem = divmod(n, block)
+        cs = np.r_[0., v.cumsum()]
+        ix = rng.integers(0, n-block+1, size=(reps,k))
+        total = (cs[ix+block] - cs[ix]).sum(axis=1)
+        if rem:
+            ix = rng.integers(0, n-block+1, size=reps)
+            total += cs[ix+rem] - cs[ix]
+        observed.append(v.mean())
+        draws.append(total/n)
+    lo, hi = np.quantile(np.mean(draws,axis=0), [.025,.975])
+    return float(np.mean(observed)), float(lo), float(hi)

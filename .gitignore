@@ -1,0 +1,8 @@
+# Local notebook runs, weights and optional research inputs
+/reproduction_outputs/
+**/.ipynb_checkpoints/
+**/__pycache__/
+*.py[cod]
+*.pt
+*.pth
+BEDOL_v3_review_inputs.zip

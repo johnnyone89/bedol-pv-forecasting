@@ -12,7 +12,7 @@ The state update has a bounded invariant domain by construction. A separate anal
 
 This repository supports re-execution of the **released BEDOL core workflow** using six public site CSV files. It does **not** contain every fitted prediction, checkpoint, bootstrap draw, full common-protocol baseline implementation, or complete MCS/SPA analysis underlying the paper. Instead, it provides the data specification, fixed chronological split, validation-selected configuration, compact paper-reference metrics, and purpose-specific notebooks for BEDOL training, evaluation, selected ablations, grouped XAI, and uncertainty diagnostics.
 
-Exact floating-point values can vary slightly across GPU models, CUDA/cuDNN versions, and PyTorch releases. The goal is faithful re-execution of the protocol and recovery of the same qualitative findings, not bit-for-bit equality.
+Training budgets, seeds, hardware and library versions can affect results. No reference scores are used to fit models or select settings on the test set.
 
 ## Repository structure
 
@@ -33,10 +33,12 @@ Exact floating-point values can vary slightly across GPU models, CUDA/cuDNN vers
 │   ├── 01_train_bedol_core.ipynb
 │   ├── 02_evaluate_and_statistics.ipynb
 │   ├── 03_ablation_study.ipynb
-│   └── 04_xai_and_uncertainty.ipynb
+│   ├── 04_xai_and_uncertainty.ipynb
+│   └── 05_supplementary_experiments.ipynb
 ├── reference/
 │   └── paper_reference_metrics.csv
 └── src/
+    ├── bedol_models.py
     └── bedol_repro.py
 ```
 
@@ -66,7 +68,29 @@ Reads the newly generated predictions, computes site-level and macro metrics, co
 Retrains only the mechanism variants needed to test the main architectural claims: fixed transition, no site embedding, no Bayesian latent, no NLinear anchor, and no teacher forcing. It is intentionally separate because these runs are computationally expensive.
 
 ### 04 — XAI and uncertainty
-Uses the freshly trained BEDOL checkpoint(s) for grouped blocked-permutation model-reliance analysis and Monte Carlo latent sampling for interval diagnostics. It does not use cached XAI or uncertainty results.
+Uses the freshly trained BEDOL checkpoint(s) for grouped blocked-permutation model-reliance analysis and Monte Carlo latent sampling for interval diagnostics. The variance combines dispersion across sampled means and conditional observation variance. A single scale factor is estimated on validation origins spaced six hours apart. Permutations of future calendar variables are reported separately from permutations of the history.
+
+### 05 — [Supplementary experiments](notebooks/05_supplementary_experiments.ipynb)
+
+Select **Run All** in Notebook 05 from the repository root or the notebooks folder. The public path runs independently of 00–04. It uses the six CSVs, two CPU threads at most, and one seed (11). Each short fit uses six epochs with ten updates per epoch and batches of 64. The output directory and a verified ZIP are written to `reproduction_outputs/05_fresh_<timestamp>`. Each run records the mode, environment, elapsed times, and checksums.
+
+| Analysis | Scope |
+| --- | --- |
+| A0–A5 | State bounds, paired forecasts, volatility, hourly and weather strata, calibration curves, resource proxy and block-length sensitivity |
+| M01–M03 | Exact encoder Jacobians, predictive distributions with and without weight sampling, and sensitivity to five simulated disruptions in observed history |
+| M04–M05 | Matched short refits, simplified models, a volatility-gated hybrid probe, local loss-weight sensitivity, parameter counts and timing |
+| M06 | Six held-out plants in turn and an all-site control. The held-out site provides its historical scale, and its embedding is the mean of the five source embeddings. |
+| M07 | Point and interval latency on the machine running the notebook |
+
+**Interpretation.** The short refits implement the limited-budget comparisons in Appendix E. They do not replace the validation-selected main experiment. For diagnostics that originally used archived models, the public path evaluates the same procedures on fresh short fits. The fresh path uses a refitted AdaptiveDecoder and a 24-hour persistence baseline. The hybrid is an illustrative comparator. Input perturbations measure forecast sensitivity and cannot establish equipment reliability.
+
+An optional path is available to users who already have the original local review ZIP. Set `BEDOL_REVIEW_ARCHIVE` to that trusted file before launching the kernel. This path validates archived forecasts, includes the archived BiGRU comparison, and uses the stored three-seed checkpoints and calibration factor where applicable. It still refits M04–M06. Its outputs are marked `05_archive_`. Neither the archive nor the original checkpoints are distributed here.
+
+### Compatibility with earlier checkouts
+
+The updated core shares the input-only state transition and stochastic weight projection with Notebook 05. **Rerun 01 before 02 or 04** if you used an earlier checkout. The old weights have a different layout. In training, a target can enter the decoder only after its own forecast has been made. The bootstrap samples paired origin losses within each site without wrapping the end of the series to the beginning.
+
+Run `python -m unittest discover -s tests` from the project root to check the target windows, scale, decoder timing and paired bootstrap without fitting a full model.
 
 ## Validation-locked protocol
 
@@ -80,7 +104,7 @@ Uses the freshly trained BEDOL checkpoint(s) for grouped blocked-permutation mod
 - Final paper seeds: **11, 29, 47**
 - Architecture and hyperparameters are selected using validation data only. The held-out test year is not used for model selection.
 
-Primary evaluation respects `recommended_for_evaluation=1`. Filled-target training can use `recommended_for_training_filled=1`. See `data/README.md` and `configs/data_dictionary.csv`.
+Each origin is indexed by the first target hour. All 24 targets must remain inside their split and satisfy its eligibility flag. Training uses `recommended_for_training_filled=1` and validation and testing use `recommended_for_evaluation=1`. The 99.5th percentile of all filled training values defines the site scale before masking. The public data yield **8,565** eligible test origins. The validation stride for model selection is 12 hours and that for interval calibration is 6 hours. See `data/README.md` and `configs/data_dictionary.csv`.
 
 ## Running the reproduction
 
@@ -89,7 +113,7 @@ pip install -r requirements.txt
 jupyter lab
 ```
 
-Run the notebooks in numerical order. Start with `FAST` mode in Notebook 01 to verify the environment before launching the longer paper-style run.
+Use 00 for the data audit. Run 01 before 02 and 04. Both 03 and 05 can be run independently. In 01, `FAST` checks the pipeline at posterior-mean weights and `PAPER` uses 50 weight draws per seed for test forecasts. Training to the longer budget may take substantial time on a CPU.
 
 ## Reference values
 
